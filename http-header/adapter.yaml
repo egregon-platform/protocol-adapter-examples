@@ -1,0 +1,146 @@
+apiVersion: "egregon.ai/v1alpha1"
+kind: "ProtocolAdapter"
+metadata:
+  annotations:
+    egregon.ai/sync-wave: "1"
+  name: "inventory-http"
+  namespace: "integrations"
+spec:
+  args:
+  - "--config-yaml"
+  - |
+    static_resources:
+      clusters:
+      - connect_timeout: "10s"
+        dns_lookup_family: "V4_ONLY"
+        load_assignment:
+          cluster_name: "upstream"
+          endpoints:
+          - lb_endpoints:
+            - endpoint:
+                address:
+                  socket_address:
+                    address: "inventory.example.org"
+                    port_value: 443
+        name: "upstream"
+        transport_socket:
+          name: "envoy.transport_sockets.tls"
+          typed_config:
+            "@type": "type.googleapis.com/envoy.extensions.transport_sockets.tls.v3.UpstreamTlsContext"
+            common_tls_context:
+              validation_context:
+                match_typed_subject_alt_names:
+                - matcher:
+                    exact: "inventory.example.org"
+                  san_type: "DNS"
+                trusted_ca:
+                  filename: "/etc/ssl/certs/ca-certificates.crt"
+            sni: "inventory.example.org"
+        type: "STRICT_DNS"
+      listeners:
+      - address:
+          socket_address:
+            address: "0.0.0.0"
+            port_value: 8080
+        filter_chains:
+        - filters:
+          - name: "envoy.filters.network.http_connection_manager"
+            typed_config:
+              "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"
+              http_filters:
+              - name: "envoy.filters.http.credential_injector"
+                typed_config:
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.credential_injector.v3.CredentialInjector"
+                  allow_request_without_credential: false
+                  credential:
+                    name: "envoy.http.injected_credentials.generic"
+                    typed_config:
+                      "@type": "type.googleapis.com/envoy.extensions.http.injected_credentials.generic.v3.Generic"
+                      credential:
+                        name: "cloud_authorization"
+                      header: "X-API-Key"
+                  overwrite: true
+              - name: "envoy.filters.http.router"
+                typed_config:
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+              route_config:
+                virtual_hosts:
+                - domains:
+                  - "*"
+                  name: "upstream"
+                  routes:
+                  - match:
+                      prefix: "/"
+                    route:
+                      cluster: "upstream"
+                      host_rewrite_literal: "inventory.example.org"
+                      timeout: "120s"
+              stat_prefix: "proxy"
+        name: "proxy"
+      - address:
+          socket_address:
+            address: "0.0.0.0"
+            port_value: 8081
+        filter_chains:
+        - filters:
+          - name: "envoy.filters.network.http_connection_manager"
+            typed_config:
+              "@type": "type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager"
+              http_filters:
+              - name: "envoy.filters.http.router"
+                typed_config:
+                  "@type": "type.googleapis.com/envoy.extensions.filters.http.router.v3.Router"
+              route_config:
+                virtual_hosts:
+                - domains:
+                  - "*"
+                  name: "health"
+                  routes:
+                  - direct_response:
+                      body:
+                        inline_string: "ok"
+                      status: 200
+                    match:
+                      prefix: "/"
+              stat_prefix: "health"
+        name: "health"
+      secrets:
+      - generic_secret:
+          secret:
+            environment_variable: "CLOUD_AUTHORIZATION"
+        name: "cloud_authorization"
+  - "--disable-hot-restart"
+  - "--log-level"
+  - "info"
+  env:
+  - name: "CLOUD_AUTHORIZATION"
+    valueFrom:
+      secretKeyRef:
+        key: "api_key"
+        name: "inventory-api-key"
+  env_from: []
+  image: "envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
+  network_policy:
+    external:
+      mode: "Restricted"
+      rules:
+      - fqdn: "inventory.example.org"
+        ports:
+        - port: 443
+          protocol: "TCP"
+  ports:
+  - name: "http"
+    port: 80
+    target_port: 8080
+  readiness_probe:
+    httpGet:
+      path: "/"
+      port: 8081
+  replicas: 2
+  resources:
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+    requests:
+      cpu: "50m"
+      memory: "64Mi"

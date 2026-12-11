@@ -1,0 +1,107 @@
+apiVersion: "v1"
+data:
+  SSHPIPER_SCRIPT: |
+    local function read(name)
+      local file = io.open("/etc/sshpiper/upstream/" .. name, "rb")
+      if file == nil then
+        return nil
+      end
+      local content = file:read("*a")
+      file:close()
+      if content == "" then
+        return nil
+      end
+      return content
+    end
+
+    function sshpiper_on_noauth(conn)
+      local known_hosts = read("known_hosts")
+      local credential = read("private_key")
+      if known_hosts == nil or credential == nil then
+        sshpiper_log("error", "upstream known_hosts or private_key is missing or empty; refusing the connection")
+        return nil
+      end
+      return {
+        host = "prod.example.org:22",
+        username = "diagnostics",
+        known_hosts_data = known_hosts,
+        private_key_data = credential,
+      }
+    end
+kind: "ConfigMap"
+metadata:
+  annotations:
+    egregon.ai/sync-wave: "0"
+  name: "example-ssh-script"
+  namespace: "integrations"
+---
+apiVersion: "egregon.ai/v1alpha1"
+kind: "ProtocolAdapter"
+metadata:
+  annotations:
+    egregon.ai/sync-wave: "1"
+  name: "example-ssh"
+  namespace: "integrations"
+spec:
+  args:
+  - "--port=2222"
+  - "--server-key=/etc/sshpiper/frontend/host_key"
+  - "--server-key-generate-mode=disable"
+  - "/sshpiperd/plugins/lua"
+  - "--script=/etc/sshpiper/script/SSHPIPER_SCRIPT"
+  env:
+  - name: "FRONTEND_HOST_PUBLIC_KEY"
+    valueFrom:
+      secretKeyRef:
+        key: "host_key.pub"
+        name: "example-ssh-frontend"
+  env_from:
+  - configMapRef:
+      name: "example-ssh-script"
+  image: "ghcr.io/tg123/sshpiperd:full-v1.6.2@sha256:fde25327a531c08885629aec8db5534ffed68018054e6d58544308a244c6d7fa"
+  network_policy:
+    external:
+      mode: "Restricted"
+      rules:
+      - fqdn: "prod.example.org"
+        ports:
+        - port: 22
+          protocol: "TCP"
+  ports:
+  - name: "ssh"
+    port: 22
+    target_port: 2222
+  readiness_probe:
+    tcpSocket:
+      port: 2222
+  replicas: 2
+  resources:
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+  volume_mounts:
+  - mountPath: "/etc/sshpiper/frontend"
+    name: "frontend-key"
+    readOnly: true
+  - mountPath: "/etc/sshpiper/upstream"
+    name: "upstream"
+    readOnly: true
+  - mountPath: "/etc/sshpiper/script"
+    name: "script"
+    readOnly: true
+  volumes:
+  - name: "frontend-key"
+    secret:
+      items:
+      - key: "host_key"
+        path: "host_key"
+      secretName: "example-ssh-frontend"
+  - name: "upstream"
+    secret:
+      secretName: "example-ssh-upstream"
+  - configMap:
+      name: "example-ssh-script"
+    name: "script"
